@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=540, initial-scale=1">
+    <title>Living Earth map scene</title>
+    <style>
+      @font-face {
+        font-family: "Plus Jakarta Sans";
+        src: url("/assets/fonts/PlusJakartaSans.ttf") format("truetype");
+        font-display: block;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        width: 540px;
+        height: 960px;
+        overflow: hidden;
+        background: #071b28;
+      }
+      canvas {
+        display: block;
+        width: 540px;
+        height: 960px;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene" width="540" height="960" aria-label="Animated terrain map"></canvas>
+    <script type="module">
+      window.addEventListener("error", (event) => {
+        window.sceneLoadError = event.message || "Map scene failed to initialize.";
+      });
+      window.addEventListener("unhandledrejection", (event) => {
+        window.sceneLoadError = event.reason?.message ?? String(event.reason);
+      });
+      const canvas = document.querySelector("#scene");
+      const context = canvas.getContext("2d", { alpha: false });
+      const query = new URLSearchParams(location.search);
+      const sceneUrl = query.get("scene");
+      const [episodeResponse, geoResponse, terrain] = await Promise.all([
+        fetch(sceneUrl),
+        fetch("/assets/geojson/countries.geojson"),
+        new Promise((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => resolve(image);
+          image.onerror = () => reject(new Error("Could not load the Earth terrain texture."));
+          image.src = "/assets/textures/earth-equirectangular.jpg";
+        }),
+      ]);
+      if (!episodeResponse.ok) throw new Error(`Could not load scene JSON (${episodeResponse.status}).`);
+      if (!geoResponse.ok) throw new Error(`Could not load country GeoJSON (${geoResponse.status}).`);
+      const episode = await episodeResponse.json();
+      const geojson = await geoResponse.json();
+      const worldWidth = terrain.naturalWidth;
+      const worldHeight = terrain.naturalHeight;
+      const wrapLongitude = (longitude) => ((longitude + 180) % 360 + 360) % 360 - 180;
+      const worldPoint = (coordinate, previousLongitude) => {
+        let longitude = coordinate[0];
+        if (previousLongitude !== null) {
+          while (longitude - previousLongitude > 180) longitude -= 360;
+          while (longitude - previousLongitude < -180) longitude += 360;
+        }
+        return [
+          ((longitude + 180) / 360) * worldWidth,
+          ((90 - coordinate[1]) / 180) * worldHeight,
+          longitude,
+        ];
+      };
+      const polygonPath = (rings) => {
+        const path = new Path2D();
+        for (const ring of rings) {
+          let previousLongitude = null;
+          let first = true;
+          for (const coordinate of ring) {
+            const [x, y, longitude] = worldPoint(coordinate, previousLongitude);
+            if (first) {
+              path.moveTo(x, y);
+              first = false;
+            } else {
+              path.lineTo(x, y);
+            }
+            previousLongitude = longitude;
+          }
+          path.closePath();
+        }
+        return path;
+      };
+      const countryPaths = geojson.features.map((feature) => {
+        const geometry = feature.geometry;
+        const polygons = geometry.type === "Polygon"
+          ? [geometry.coordinates]
+          : geometry.type === "MultiPolygon"
+            ? geometry.coordinates
+            : [];
+        return {
+          iso3: feature.properties?.ISO_A3,
+          paths: polygons.map(polygonPath),
+        };
+      });
+      await document.fonts.load('700 28px "Plus Jakarta Sans"');
+      await document.fonts.ready;
+
+      const ease = (value) => {
+        const t = Math.max(0, Math.min(1, value));
+        return t * t * (3 - 2 * t);
+      };
+      const lerp = (a, b, amount) => a + (b - a) * amount;
+      const cameraAt = (time) => {
+        const scenes = episode.scenes;
+        let targetIndex = scenes.findIndex((scene) => time < scene.end);
+        if (targetIndex < 0) targetIndex = scenes.length - 1;
+        const target = scenes[targetIndex];
+        if (targetIndex === 0 || time >= target.start + 1.4) {
+          return { center: target.center, zoom: target.zoom };
+        }
+        const previous = scenes[targetIndex - 1];
+        const progress = ease((time - target.start) / Math.min(1.4, target.end - target.start));
+        const longitudeDelta = wrapLongitude(target.center[0] - previous.center[0]);
+        return {
+          center: [
+            wrapLongitude(previous.center[0] + longitudeDelta * progress),
+            lerp(previous.center[1], target.center[1], progress),
+          ],
+          zoom: lerp(previous.zoom, target.zoom, progress),
+        };
+      };
+      const project = (coordinate, camera, scale) => [
+        canvas.width / 2 + wrapLongitude(coordinate[0] - camera.center[0]) * scale,
+        canvas.height / 2 + (camera.center[1] - coordinate[1]) * scale,
+      ];
+
+      const drawTerrain = (camera, pixelsPerDegree) => {
+        const scale = (pixelsPerDegree * 360) / worldWidth;
+        const centerX = ((wrapLongitude(camera.center[0]) + 180) / 360) * worldWidth;
+        const centerY = ((90 - camera.center[1]) / 180) * worldHeight;
+        const translateX = canvas.width / 2 - centerX * scale;
+        const translateY = canvas.height / 2 - centerY * scale;
+
+        context.setTransform(1, 0, 0, 1, 0, 0);
+        context.fillStyle = "#071b28";
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.setTransform(scale, 0, 0, scale, translateX, translateY);
+        for (const copy of [-1, 0, 1]) {
+          context.drawImage(terrain, copy * worldWidth, 0);
+        }
+
+        context.lineJoin = "round";
+        context.lineCap = "round";
+        context.lineWidth = 0.7 / scale;
+        context.strokeStyle = "rgba(227, 238, 226, 0.36)";
+        for (const country of countryPaths) {
+          if (episode.highlightIso3.includes(country.iso3)) continue;
+          for (const polygon of country.paths) {
+            for (const copy of [-1, 0, 1]) {
+              context.save();
+              context.translate(copy * worldWidth, 0);
+              context.stroke(polygon);
+              context.restore();
+            }
+          }
+        }
+
+        for (const country of countryPaths) {
+          if (!episode.highlightIso3.includes(country.iso3)) continue;
+          for (const polygon of country.paths) {
+            for (const copy of [-1, 0, 1]) {
+              context.save();
+              context.translate(copy * worldWidth, 0);
+              context.globalCompositeOperation = "multiply";
+              context.fillStyle = "rgba(251, 153, 55, 0.38)";
+              context.fill(polygon, "evenodd");
+              context.globalCompositeOperation = "source-over";
+              context.shadowColor = "rgba(255, 190, 96, 0.92)";
+              context.shadowBlur = 3.2 / scale;
+              context.lineWidth = 1.7 / scale;
+              context.strokeStyle = "rgba(255, 207, 123, 0.98)";
+              context.stroke(polygon);
+              context.restore();
+            }
+          }
+        }
+        context.setTransform(1, 0, 0, 1, 0, 0);
+      };
+
+      const drawCallouts = (time, camera, pixelsPerDegree) => {
+        const visible = episode.callouts.filter((callout) => time >= callout.at).slice(-2);
+        for (const callout of visible) {
+          const [x, y] = project(callout.coordinate, camera, pixelsPerDegree);
+          if (x < -40 || x > canvas.width + 40 || y < 80 || y > canvas.height - 100) continue;
+          const fade = Math.min(1, (time - callout.at) / 0.24);
+          const pulse = 1 + Math.sin((time - callout.at) * 5) * 0.12;
+          const rightSide = x < canvas.width * 0.54;
+          const labelX = Math.max(28, Math.min(canvas.width - 188, x + (rightSide ? 98 : -188)));
+          const labelY = Math.max(142, Math.min(canvas.height - 170, y - 58));
+          context.save();
+          context.globalAlpha = fade;
+          context.lineWidth = 2;
+          context.strokeStyle = "rgba(255, 201, 111, 0.94)";
+          context.shadowColor = "rgba(255, 175, 85, 0.75)";
+          context.shadowBlur = 12;
+          context.beginPath();
+          context.moveTo(x, y);
+          context.lineTo(x + (rightSide ? 20 : -20), y - 20);
+          context.lineTo(labelX + (rightSide ? 0 : 176), labelY + 36);
+          context.stroke();
+          context.fillStyle = "#fff3d4";
+          context.beginPath();
+          context.arc(x, y, 5.5 * pulse, 0, Math.PI * 2);
+          context.fill();
+          context.beginPath();
+          context.arc(x, y, 13 * pulse, 0, Math.PI * 2);
+          context.stroke();
+          context.shadowBlur = 0;
+          context.fillStyle = "rgba(5, 23, 34, 0.88)";
+          context.fillRect(labelX, labelY, 176, 46);
+          context.fillStyle = "#ffc46b";
+          context.font = '700 16px "Plus Jakarta Sans"';
+          context.textAlign = "left";
+          context.textBaseline = "middle";
+          context.fillText(callout.label.toUpperCase(), labelX + 12, labelY + 23, 152);
+          if (callout.detail) {
+            context.fillStyle = "rgba(234, 241, 232, 0.92)";
+            context.font = '500 11px "Plus Jakarta Sans"';
+            context.fillText(callout.detail, labelX + 12, labelY + 40, 152);
+          }
+          context.restore();
+        }
+      };
+
+      const drawSubtitles = (time) => {
+        const words = episode.subtitles;
+        const activeIndex = words.findIndex((word) => time >= word.start && time < word.end);
+        if (activeIndex < 0) return;
+        let first = activeIndex;
+        let last = activeIndex;
+        while (first > 0 && words[first].start - words[first - 1].end < 0.48 && activeIndex - first < 2) first--;
+        while (last + 1 < words.length && words[last + 1].start - words[last].end < 0.48 && last - activeIndex < 2) last++;
+        const phrase = words.slice(first, last + 1);
+        const fontSize = phrase.length > 4 ? 25 : 29;
+        context.save();
+        context.font = `800 ${fontSize}px "Plus Jakarta Sans"`;
+        context.textAlign = "left";
+        context.textBaseline = "middle";
+        const widths = phrase.map((word) => context.measureText(word.text).width);
+        const gap = 8;
+        const totalWidth = widths.reduce((sum, width) => sum + width, 0) + gap * (phrase.length - 1);
+        let x = (canvas.width - totalWidth) / 2;
+        const y = 832;
+        context.fillStyle = "rgba(3, 17, 26, 0.68)";
+        context.beginPath();
+        context.roundRect(Math.max(18, x - 18), y - 31, Math.min(canvas.width - 36, totalWidth + 36), 62, 16);
+        context.fill();
+        phrase.forEach((word, offset) => {
+          const isActive = first + offset === activeIndex;
+          context.lineWidth = 5;
+          context.strokeStyle = "rgba(2, 12, 19, 0.92)";
+          context.shadowColor = isActive ? "rgba(255, 185, 87, 0.75)" : "transparent";
+          context.shadowBlur = isActive ? 12 : 0;
+          context.strokeText(word.text, x, y);
+          context.fillStyle = isActive ? "#ffc46b" : "#f7f5eb";
+          context.fillText(word.text, x, y);
+          x += widths[offset] + gap;
+        });
+        context.restore();
+      };
+
+      const drawOverlay = (time, camera, pixelsPerDegree) => {
+        context.setTransform(1, 0, 0, 1, 0, 0);
+        const vignette = context.createLinearGradient(0, 0, 0, canvas.height);
+        vignette.addColorStop(0, "rgba(2, 14, 22, 0.64)");
+        vignette.addColorStop(0.27, "rgba(2, 14, 22, 0.04)");
+        vignette.addColorStop(0.68, "rgba(2, 14, 22, 0.02)");
+        vignette.addColorStop(1, "rgba(2, 14, 22, 0.7)");
+        context.fillStyle = vignette;
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.fillStyle = "rgba(255, 196, 107, 0.95)";
+        context.font = '700 12px "Plus Jakarta Sans"';
+        context.textAlign = "center";
+        context.textBaseline = "middle";
+        context.fillText("FIELD NOTES  /  THE LIVING EARTH", canvas.width / 2, 52);
+        context.fillStyle = "#fff8e9";
+        context.font = '800 34px "Plus Jakarta Sans"';
+        context.shadowColor = "rgba(0, 0, 0, 0.4)";
+        context.shadowBlur = 12;
+        context.fillText(episode.title.toUpperCase(), canvas.width / 2, 103, canvas.width - 54);
+        context.shadowBlur = 0;
+        drawCallouts(time, camera, pixelsPerDegree);
+        drawSubtitles(time);
+        context.textAlign = "center";
+        context.fillStyle = "rgba(236, 242, 235, 0.76)";
+        context.font = '600 11px "Plus Jakarta Sans"';
+        context.fillText("TERRAIN • BORDERS • STORIES", canvas.width / 2, 920);
+      };
+
+      window.renderAtTime = (time) => {
+        const camera = cameraAt(time);
+        const degreesToEdge = Math.max(3, 87 - Math.abs(camera.center[1]));
+        const minimumZoom =
+          canvas.height / (2 * degreesToEdge * (canvas.width / 360));
+        camera.zoom = Math.max(camera.zoom, minimumZoom);
+        const pixelsPerDegree = (canvas.width / 360) * camera.zoom;
+        drawTerrain(camera, pixelsPerDegree);
+        drawOverlay(time, camera, pixelsPerDegree);
+      };
+      window.episodeInfo = {
+        durationSeconds: episode.durationSeconds,
+        fps: episode.fps ?? 24,
+      };
+      window.sceneReady = true;
+    </script>
+  </body>
+</html>

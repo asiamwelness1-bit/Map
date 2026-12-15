@@ -1,0 +1,8 @@
+node_modules/
+.env
+jobs/*
+!jobs/.gitkeep
+out/*.raw
+out/*.mp4
+!out/.gitkeep
+npm-debug.log*

@@ -1,0 +1,22 @@
+{
+  "name": "living-earth-shorts-pipeline",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Automated vertical map-story video generation pipeline",
+  "scripts": {
+    "generate": "node src/gemini/generator.js",
+    "render": "node src/renderer/render_video.js",
+    "watch": "node src/watchdog.js",
+    "test": "node --test",
+    "test:render": "node src/renderer/render_video.js --scene tests/fixtures/chile-demo.json --out out/test-render.mp4",
+    "check": "npm test && npm run test:render"
+  },
+  "dependencies": {
+    "@google/genai": "^3.9.0",
+    "chokidar": "^6.0.1",
+    "dotenv": "^18.0.10",
+    "ffmpeg-static": "^5.3.0",
+    "playwright": "^1.66.0"
+  }
+}
